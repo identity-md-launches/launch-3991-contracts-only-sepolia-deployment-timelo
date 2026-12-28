@@ -311,6 +311,58 @@ contract TimeLockMerkleDropH19AdversarialTest is DropFixture, WalletGas {
         vm.expectRevert(TimeLockMerkleDrop.InvalidProof.selector);
         drop.claim(0, leaf, proof);
         _assertUntouched(0);
+        assertFalse(drop.isLeafClaimed(leaf));
+    }
+
+    /// @dev The leaf is what gets used up, whoever sends it and whichever index they name.
+    function test_usedLeafIsRefusedUnderEveryOtherIndex() public {
+        vm.warp(UNLOCK);
+        bytes32[] memory p = _proof(0);
+        _claim(0);
+        assertTrue(drop.isLeafClaimed(leaves[0]));
+        vm.warp(EXPIRES - 1);
+        for (uint256 i = 1; i < LEAVES; ++i) {
+            address[2] memory callers = [_account(0), stranger];
+            for (uint256 j; j < 2; ++j) {
+                vm.prank(callers[j]);
+                vm.expectRevert(TimeLockMerkleDrop.AlreadyClaimed.selector);
+                drop.claim(_index(i), leaves[0], p);
+            }
+            _assertUntouched(_index(i));
+            _claim(i); // the index is still free for its own leaf
+        }
+    }
+
+    /// @dev No failure may use a leaf up: not a taken index, a wrong time or a wrong proof.
+    function test_refusedClaimsLeaveTheLeafUsable() public {
+        bytes32[] memory p = _proof(1);
+        vm.warp(UNLOCK - 1);
+        vm.expectRevert(TimeLockMerkleDrop.NotYetUnlocked.selector);
+        drop.claim(1, leaves[1], p);
+        vm.warp(UNLOCK);
+        vm.expectRevert(TimeLockMerkleDrop.InvalidProof.selector);
+        drop.claim(1, leaves[1], new bytes32[](0));
+        _claim(0);
+        vm.expectRevert(TimeLockMerkleDrop.AlreadyClaimed.selector);
+        drop.claim(0, leaves[1], p);
+        assertFalse(drop.isLeafClaimed(leaves[1]));
+        _claim(1);
+        assertTrue(drop.isLeafClaimed(leaves[1]));
+        (address who,,) = drop.claimRecord(0);
+        assertEq(who, _account(0));
+    }
+
+    /// @dev The root is public. For every tree it verifies with an empty proof, and must still not open a claim.
+    function testFuzz_rootIsNeverATicket(bytes32 root, uint256 index, uint256 at, address caller) public {
+        // The fixture finds the root by its bytes, so the replacement must differ from what it looks for.
+        vm.assume(root != H19_ROOT);
+        TimeLockMerkleDropH19 d = _deployWithRoot(root);
+        vm.warp(bound(at, UNLOCK, EXPIRES - 1));
+        vm.prank(caller);
+        vm.expectRevert(TimeLockMerkleDrop.InvalidProof.selector);
+        d.claim(index, root, new bytes32[](0));
+        assertFalse(d.isClaimed(index));
+        assertFalse(d.isLeafClaimed(root));
     }
 
     /// @dev The production root, untouched: a proof for some other tree must not open it.
@@ -464,6 +516,35 @@ contract TimeLockMerkleDropH19AdversarialTest is DropFixture, WalletGas {
         vm.prank(stranger);
         drop.sweepAfterExpiry(safe);
         assertEq(safe.balance, 1 ether);
+    }
+
+    /// @dev A refused recipient costs nothing: the ETH stays and the guard is released for the next attempt.
+    function test_refusedRecipientsKeepTheEthSweepable() public {
+        vm.deal(address(drop), 1 ether);
+        vm.warp(EXPIRES);
+        vm.startPrank(OWNER);
+        vm.recordLogs();
+        vm.expectRevert(TimeLockMerkleDrop.SelfRecipient.selector);
+        drop.sweepAfterExpiry(payable(address(drop)));
+        vm.expectRevert(TimeLockMerkleDrop.ZeroRecipient.selector);
+        drop.sweepAfterExpiry(payable(address(0)));
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(address(drop).balance, 1 ether);
+        drop.sweepAfterExpiry(safe);
+        vm.stopPrank();
+        assertEq(safe.balance, 1 ether);
+    }
+
+    /// @dev Also for an owner who received the role later, and before, during and after the window.
+    function testFuzz_noOwnerCanRenounce(address next, uint256 at) public {
+        vm.assume(next != address(0));
+        vm.prank(OWNER);
+        drop.transferOwnership(next);
+        vm.warp(at);
+        vm.prank(next);
+        vm.expectRevert(TimeLockMerkleDrop.RenounceDisabled.selector);
+        drop.renounceOwnership();
+        assertEq(drop.owner(), next);
     }
 
     /// @dev Ownership is the re-entrant contract's, so the guard is the only thing that can stop the second sweep.
