@@ -30,35 +30,58 @@ Compiler: solc 0.8.26 (pinned in `foundry.toml`; the sources declare `^0.8.24`),
 
 - `isWindowOpen()` is `UNLOCK_AT <= block.timestamp < EXPIRES_AT`.
 - `claim(index, leaf, proof)` checks in this order:
-  `NotYetUnlocked` (if `ts < UNLOCK_AT`), `DropExpired` (if `ts >= EXPIRES_AT`), `AlreadyClaimed`, then
-  `InvalidProof` (OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`). A successful claim sets the index's
-  bit in a packed `uint256` bitmap and stores `(msg.sender, leaf, uint64(block.timestamp))`. It then emits
+  `NotYetUnlocked` (if `ts < UNLOCK_AT`), `DropExpired` (if `ts >= EXPIRES_AT`), `AlreadyClaimed` (the index was
+  claimed, or this leaf was already used under any index), then `InvalidProof` (the proof is empty, or OpenZeppelin
+  `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` fails). A successful claim sets the index's bit in a packed `uint256`
+  bitmap, marks the leaf as used and stores `(msg.sender, leaf, uint64(block.timestamp))`. It then emits
   `DropClaimed(uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt)`.
-- `isClaimed(index)`, `claimRecord(index)` and `verifyLeaf(leaf, proof)` are read-only views.
+- `isClaimed(index)`, `isLeafClaimed(leaf)`, `claimRecord(index)` and `verifyLeaf(leaf, proof)` are read-only views.
+  `verifyLeaf` is the plain `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` the brief asks for. `claim` is stricter, so
+  an eligibility check should be `proof.length > 0 && verifyLeaf(leaf, proof) && !isLeafClaimed(leaf)`.
 - `receive()` accepts optional native ETH and emits `Received`.
 - `sweepAfterExpiry(address payable to)` is owner-only and protected by `nonReentrant`. It works only when
-  `block.timestamp >= EXPIRES_AT`. It sends the whole ETH balance to `to`, reverts on a zero `to` and reverts with
+  `block.timestamp >= EXPIRES_AT`. It sends the whole ETH balance to `to`. It reverts with `ZeroRecipient` for the zero
+  address, with `SelfRecipient` for the drop itself (its own `receive()` would take the ETH straight back) and with
   `SweepFailed` if the transfer fails.
+- `renounceOwnership()` is disabled (`RenounceDisabled`), so the sweep always has an owner and ETH sent to the
+  contract cannot be locked that way.
 
 ## Assumptions and trust model (read before relying on claims)
 
-- **How leaves are built is decided off-chain.** As the brief specifies, `claim` checks only that `leaf` is in the
-  tree. It does **not** link the leaf to `index` or to `msg.sender`, and the claimant recorded is whoever sends the
-  transaction first. Anyone who knows a leaf and its proof can claim it, under any index that is still free, and the
-  same leaf can be used for several indices. OpenZeppelin's usual caveats also apply: an empty proof with
-  `leaf == MERKLE_ROOT` verifies, and so does an inner node with its sub-proof. So any reader must treat the records
-  as "first sender per index". The tests rely on the `leaf == root` case to exercise the real contract's success path.
-  No value moves on a claim, so this affects attribution only, not funds. If claims must be bound to recipients, the
-  leaf scheme and the contract need to change together (for example
-  `leaf = keccak256(bytes.concat(keccak256(abi.encode(index, account))))`, checked on-chain).
+- **Leaves are opaque.** As the brief specifies, `claim` receives a ready-made `bytes32 leaf` and checks that it is in
+  the tree. The contract does not know how a leaf was built, so it cannot link a leaf to `index` or to `msg.sender`.
+  What it does guarantee:
+  - **The public root is not a ticket.** An empty proof is refused, so `claim(index, MERKLE_ROOT, [])` reverts with
+    `InvalidProof` for every caller and index.
+  - **One claim per index and one claim per leaf.** A leaf and its proof cannot be replayed under a second index, so
+    there are never more successful claims than tree nodes that verify.
+- **What it does not guarantee** (each needs the leaf scheme, which only the requester has):
+  - *First sender wins.* The claimant recorded is whoever lands a valid `(leaf, proof)` first. Someone who copies a
+    pending claim from the mempool and is mined first becomes the claimant, and the leaf is then used up. Keep leaves
+    and proofs private until their holder has claimed, or treat the records as "first sender per leaf".
+  - *The index is the caller's choice.* A leaf holder may claim under any free index, including one meant for someone
+    else; that person must then pick another free index. `isClaimed(i)` means "some leaf was claimed under i".
+  - *Inner nodes.* OpenZeppelin's `MerkleProof` accepts an inner node of the tree with its shortened (non-empty) proof.
+    Refusing these needs a fixed proof length or leaves hashed on-chain, and both depend on how the root was built.
+    Inner nodes become public with the proofs, each can be used once, and no value moves on a claim.
+- **Requirements on the Hour-19 tree** (for the requester to confirm, the contract cannot check them):
+  the tree behind `MERKLE_ROOT` has **at least two leaves** (a one-leaf tree has `leaf == root` and an empty proof,
+  which is refused, so it could never be claimed), was built with OpenZeppelin's sorted-pair hashing, and contains
+  **no duplicate leaves** (a leaf value can be claimed once).
+- If claims must be bound to recipients, the leaf scheme and the contract have to change together, for example
+  `leaf = keccak256(bytes.concat(keccak256(abi.encode(index, account))))` recomputed on-chain. That closes all three
+  open points above but is only correct if the fixed root was built that way.
+- No value moves on a claim, so all of this concerns the claim records, not funds.
 - Builders can shift timestamps by a few seconds. That matters only at the window's edges.
 - `uint64(block.timestamp)` is safe until about the year 584 billion.
 
 ## Operational responsibilities / After launch
 
 - Nothing needs configuring after deployment: there are no setters.
-- **Owner (`0x293a…CEf3`) powers:** only `sweepAfterExpiry` (after expiry) plus OpenZeppelin `Ownable`'s
-  `transferOwnership` / `renounceOwnership`. Renouncing locks any ETH sent to the contract there forever.
+- **Owner (`0x293a…CEf3`) powers:** only `sweepAfterExpiry` (after expiry) plus OpenZeppelin `Ownable`'s one-step
+  `transferOwnership`, which hands the sweep right to another address (the zero address is refused). Transferring to
+  an address nobody controls would lock any ETH in the contract, so check the new owner first. `renounceOwnership` is
+  disabled. The owner has no say over claims.
 - The requester (or the cee.wtf front-end) publishes the leaves and proofs for `MERKLE_ROOT`. The contract cannot
   rebuild them.
 - After 2027-01-01T12:00:00Z the owner may sweep any ETH that was sent in.
@@ -74,8 +97,11 @@ forge fmt --check
 ```
 
 The tests use `DropHarness`, which has the same logic and times with a known 4-leaf tree, to show valid proofs at
-`UNLOCK_AT` and `EXPIRES_AT - 1`. They also check reverts at `UNLOCK_AT - 1` and `EXPIRES_AT`, duplicate and invalid
-claims, that bitmap entries stay independent, and that sweeping is limited by time and owner, blocked against
-reentrancy and refused for a rejecting or zero recipient.
+`UNLOCK_AT` and `EXPIRES_AT - 1` (no leaf of the real root is known here, so the deployed contract's success path is
+exercised through that harness). They also check reverts at `UNLOCK_AT - 1` and `EXPIRES_AT`, duplicate and invalid
+claims, that the root and any empty proof are refused on the deployed contract and the harness, that a leaf cannot be
+replayed under another index or by another sender, that bitmap entries stay independent, and that sweeping is limited
+by time and owner, blocked against reentrancy, refused for a rejecting, zero or self recipient and cannot be orphaned
+by `renounceOwnership`.
 Dependencies are vendored as plain files: `lib/forge-std` v1.9.7 and `lib/openzeppelin-contracts` v5.1.0.
 Passing tests are not an audit. Slither was not available here.
